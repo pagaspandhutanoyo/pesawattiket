@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Requests\BookingShowRequest;
 use App\Http\Requests\StorePassengerDetailRequest;
 use App\Interfaces\FlightRepositoryInterface;
 use App\Interfaces\TransactionRepositoryInterface;
@@ -26,7 +27,20 @@ class BookingController extends Controller
 
     public function booking(Request $request, $flightNumber)
     {
-        $this->transactionRepository->saveTransactionDataToSession($request->all());
+        $data = $request->all();
+        
+        // Validasi flight_class_id ada
+        if (!isset($data['flight_class_id']) || empty($data['flight_class_id'])) {
+            return redirect()->route('flights.show', ['flightNumber' => $flightNumber])
+                ->with('error', 'Please select a flight class first.');
+        }
+        
+        // Pastikan flight_class_id disimpan di session
+        $this->transactionRepository->saveTransactionDataToSession([
+            'flight_class_id' => $data['flight_class_id'],
+            'flight_number' => $flightNumber
+        ]);
+        
         return redirect()->route('booking.chooseSeat', ['flightNumber' => $flightNumber]); 
     }
 
@@ -56,7 +70,7 @@ class BookingController extends Controller
         // Validate flight_class_id exists in session
         if (!$transaction || !isset($transaction['flight_class_id'])) {
             return redirect()
-                ->route('booking', ['flightNumber' => $flightNumber])
+                ->route('flights.show', ['flightNumber' => $flightNumber])
                 ->with('error', 'Please complete the booking step first.');
         }
 
@@ -82,7 +96,7 @@ class BookingController extends Controller
             'passengers' => $data['passengers'],
             'name' => $data['name'] ?? null,
             'email' => $data['email'] ?? null,
-            'phone' => $data['phone'] ?? ($data['phone_number'] ?? null), // simpan HANYA 'phone'
+            'phone' => $data['phone'] ?? ($data['phone_number'] ?? null),
         ]);
         
         return redirect()->route('booking.checkout', ['flightNumber' => $flightNumber]);
@@ -91,44 +105,96 @@ class BookingController extends Controller
     public function checkout($flightNumber)
     {
         $transaction = $this->transactionRepository->getTransactionDataFromSession();
+        
+        // Validasi flight_class_id ada di session
+        if (!$transaction || !isset($transaction['flight_class_id'])) {
+            return redirect()->route('booking', ['flightNumber' => $flightNumber])
+                ->with('error', 'Please select a class first.');
+        }
+        
         if (empty($transaction['passengers'])) {
             return redirect()->route('booking.passengerDetails', ['flightNumber' => $flightNumber])
                 ->with('error', 'Isi data penumpang terlebih dahulu.');
         }
+        
         $flight = $this->flightRepository->getFlightByFlightNumber($flightNumber);
         $tier = $flight->classes->find($transaction['flight_class_id']);
 
         return view('pages.booking.checkout', compact('transaction', 'flight', 'tier'));
     }
 
-    public function payment(Request $request)
+    public function payment(Request $request, $flightNumber)
     {
-        $this->transactionRepository->saveTransactionDataToSession($request->all());
+        $transaction = $this->transactionRepository->getTransactionDataFromSession();
+        
+        // Validasi flight_class_id ada di session
+        if (!$transaction || !isset($transaction['flight_class_id'])) {
+            return redirect()->route('booking', ['flightNumber' => $flightNumber])
+                ->with('error', 'Please select a class first.');
+        }
 
-        $transaction = $this->transactionRepository->saveTransaction(
-            $this->transactionRepository->getTransactionDataFromSession()
-        );
+        // Merge data dari request dengan session
+        $data = array_merge($transaction, $request->all());
+        
+        // Pastikan flight_class_id tetap ada
+        if (!isset($data['flight_class_id'])) {
+            $data['flight_class_id'] = $transaction['flight_class_id'];
+        }
 
-        // Set your Merchant Server Key
-        Config::$serverKey = config('midtrans.serverKey');
-        Config::$isProduction = config('midtrans.isProduction');
-        Config::$isSanitized = config('midtrans.isSanitized');
-        Config::$is3ds = config('midtrans.is3ds');
+        $this->transactionRepository->saveTransactionDataToSession($data);
 
-        $params = [
-            'transaction_details' => [
-                'order_id'      => $transaction->code,
-                'gross_amount'  => $transaction->grandtotal,
-            ]
-        ];
+        try {
+            $transaction = $this->transactionRepository->saveTransaction($data);
 
-        $paymentUrl = Snap::createTransaction($params)->redirect_url;
+            // Set your Merchant Server Key
+            \Midtrans\Config::$serverKey = config('midtrans.serverKey');
+            // Set to Development/Sandbox Environment (default). Set to true for Production Environment (accept real transaction).
+            \Midtrans\Config::$isProduction = config('midtrans.isProduction');
+            // Set sanitization on (default)
+            \Midtrans\Config::$isSanitized = config('midtrans.isSanitized');
+            // Set 3DS transaction for credit card to true
+            \Midtrans\Config::$is3ds = config('midtrans.is3ds');
 
-        return redirect($paymentUrl);
+            $params = [
+                'transaction_details' => [
+                    'order_id' => $transaction->code,
+                    'gross_amount' => $transaction->grandtotal,
+                ],
+            ];
+
+            $paymentUrl = \Midtrans\Snap::createTransaction($params)->redirect_url;
+
+            return redirect($paymentUrl);
+        } catch (\InvalidArgumentException $e) {
+            return redirect()->route('booking.checkout', ['flightNumber' => $flightNumber])
+                ->with('error', $e->getMessage());
+        }
     }
+    public function success(Request $request)
+    {
+        $transaction = $this->transactionRepository->getTransactionByCode($request->order_id);
+
+        if (!$transaction) {
+            return redirect()->route('home');
+        }
+
+        return view('pages.booking.success', compact('transaction'));
+    }
+
+
 
     public function checkBooking()
     {
         return view('pages.booking.check-booking');
+    }
+    public function show(BookingShowRequest $request)
+    {
+        $transaction = $this->transactionRepository->getTransactionByCodePhone($request->code, $request->phone);
+
+        if (!$transaction) {
+            return redirect()->back()->with('error', 'Data Transaksi Tidak Ditemukan');
+        }
+
+        return view('pages.booking.detail', compact('transaction'));
     }
 }

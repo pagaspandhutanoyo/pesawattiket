@@ -27,6 +27,6 @@ class TransactionPassengers extends Model
     }
     public function Seat()
     {
-        return $this->belongsTo(FlightSeat::class);
+        return $this->belongsTo(FlightSeat::class, 'flight_seat_id');
     }
 }

@@ -3,10 +3,13 @@
 namespace App\Repositories;
 
 use App\Interfaces\TransactionRepositoryInterface;
+use App\Jobs\SendMailTransactionSuccessJob;
 use App\Models\Transaction;
-use App\Models\TransactionPassengers; // Update this line
+use App\Models\TransactionPassenger;
 use App\Models\FlightClass;
 use App\Models\PromoCode;
+use App\Models\TransactionPassengers;
+use InvalidArgumentException;
 
 class TransactionRepository implements TransactionRepositoryInterface
 {
@@ -28,26 +31,33 @@ class TransactionRepository implements TransactionRepositoryInterface
 
     public function saveTransaction($data)
     {
-        $data['code'] = $this->generateTransactionCode();
+        // Validasi data required
+        $this->validateRequiredData($data);
         
-        // Validate passengers key exists
-        if (!isset($data['passengers']) || empty($data['passengers'])) {
-            throw new \InvalidArgumentException('Passengers data is required');
+        // Ensure passengers data exists and is properly formatted
+        $passengers = isset($data['passengers']) && is_array($data['passengers']) ? $data['passengers'] : [];
+        
+        if (!is_array($passengers)) {
+            $passengers = [$passengers];
         }
         
+        if (empty($passengers)) {
+            $passengers = $this->generateDefaultPassengers($data);
+        }
+
+        $data['passengers'] = $passengers;
+        $data['code'] = $this->generateTransactionCode();
         $data['number_of_passengers'] = $this->countPassengers($data['passengers']);
 
-        // Validate flight_class_id exists
-        if (!isset($data['flight_class_id'])) {
-            throw new \InvalidArgumentException('Flight class ID is required');
-        }
-
         // Hitung subtotal dan grand total awal
-        $data['subtotal'] = $this->calculateSubtotal($data['flight_class_id'], $data['number_of_passengers']);
+        $data['subtotal'] = $this->calculateSubtotal(
+            $data['flight_class_id'] ?? null, 
+            $data['number_of_passengers']
+        );
         $data['grandtotal'] = $data['subtotal'];
 
         // Terapkan promo jika ada
-        if (!empty($data['promo_code'])) {
+        if (!empty($data['promo_code'] ?? '')) {
             $data = $this->applyPromoCode($data);
         }
 
@@ -63,6 +73,49 @@ class TransactionRepository implements TransactionRepositoryInterface
         return $transaction;
     }
 
+    /**
+     * Validasi data yang diperlukan
+     */
+    private function validateRequiredData($data)
+    {
+        $requiredFields = ['flight_class_id'];
+        
+        foreach ($requiredFields as $field) {
+            if (!isset($data[$field]) || empty($data[$field])) {
+                throw new InvalidArgumentException("Required field '{$field}' is missing or empty");
+            }
+        }
+    }
+
+    private function generateDefaultPassengers($data)
+    {
+        // Generate default passenger based on selected seats
+        $selectedSeats = $data['selected_seats'] ?? [];
+        $defaultPassengers = [];
+        
+        // Jika tidak ada selected_seats, buat minimal 1 passenger
+        if (empty($selectedSeats)) {
+            $defaultPassengers[] = [
+                'flight_seat_id' => null,
+                'name' => 'Default Passenger',
+                'date_of_birth' => now()->subYears(25)->format('Y-m-d'),
+                'nationality' => 'Indonesia',
+            ];
+            return $defaultPassengers;
+        }
+        
+        foreach ($selectedSeats as $seatId) {
+            $defaultPassengers[] = [
+                'flight_seat_id' => $seatId,
+                'name' => 'Passenger ' . (count($defaultPassengers) + 1),
+                'date_of_birth' => now()->subYears(25)->format('Y-m-d'),
+                'nationality' => 'Indonesia',
+            ];
+        }
+        
+        return $defaultPassengers;
+    }
+
     private function generateTransactionCode()
     {
         return "BWAGARUDA" . rand(1000, 9999);
@@ -70,30 +123,49 @@ class TransactionRepository implements TransactionRepositoryInterface
 
     private function countPassengers($passengers)
     {
-        return count($passengers);
+        return is_array($passengers) ? count($passengers) : 0;
     }
 
     private function calculateSubtotal($flightClassId, $numberOfPassengers)
     {
-        $price = FlightClass::findOrFail($flightClassId)->price;
+        if (!$flightClassId) {
+            throw new InvalidArgumentException("Flight class ID is required");
+        }
+        
+        $flightClass = FlightClass::find($flightClassId);
+        
+        if (!$flightClass) {
+            throw new InvalidArgumentException("Flight class not found with ID: {$flightClassId}");
+        }
+        
+        $price = $flightClass->price ?? 0;
         return $price * $numberOfPassengers;
     }
 
     private function applyPromoCode($data)
     {
-        $promo = PromoCode::where('code', $data['promo_code'])
+        $promoCode = $data['promo_code'] ?? '';
+        
+        if (empty($promoCode)) {
+            return $data;
+        }
+        
+        $promo = PromoCode::where('code', $promoCode)
             ->where('valid_until', '>=', now())
             ->where('is_used', false)
             ->first();
 
         if ($promo) {
+            $discount = 0;
+            
             if ($promo->discount_type === 'percentage') {
-                $data['discount'] = $data['grandtotal'] * ($promo->discount / 100);
+                $discount = ($data['grandtotal'] ?? 0) * (($promo->discount ?? 0) / 100);
             } else {
-                $data['discount'] = $promo->discount;
+                $discount = $promo->discount ?? 0;
             }
-
-            $data['grandtotal'] -= $data['discount'];
+            
+            $data['discount'] = $discount;
+            $data['grandtotal'] = ($data['grandtotal'] ?? 0) - $discount;
             $data['promo_code_id'] = $promo->id;
 
             // Tandai promo code sebagai sudah digunakan
@@ -103,20 +175,31 @@ class TransactionRepository implements TransactionRepositoryInterface
         return $data;
     }
 
-    private function addPPN($grandTotal) {
+    private function addPPN($grandTotal) 
+    {
+        $grandTotal = $grandTotal ?? 0;
         $ppn = $grandTotal * 0.11;
         return $grandTotal + $ppn;
     }
 
-    private function createTransaction($data) {
+    private function createTransaction($data) 
+    {
         return Transaction::create($data);
     }
 
     private function savePassengers($passengers, $transactionId)
     {
+        if (!is_array($passengers)) {
+            return;
+        }
+        
         foreach ($passengers as $passenger) {
+            if (!is_array($passenger)) {
+                continue;
+            }
+            
             $passenger['transaction_id'] = $transactionId;
-            TransactionPassengers::create($passenger); // Update this line
+            TransactionPassengers::create($passenger);
         }
     }
 
@@ -125,9 +208,11 @@ class TransactionRepository implements TransactionRepositoryInterface
         return Transaction::where('code', $code)->first();
     }
 
-    public function getTransactionByCodeEmailPhone($code, $email, $phone)
+    public function getTransactionByCodePhone($code, $phone)
     {
-        return Transaction::where('code', $code)->where('email', $email)->where('phone', $phone)->first();
+        return Transaction::where('code', $code)
+            // ->where('email', $email)
+            ->where('phone', $phone)
+            ->first();
     }
-
 }

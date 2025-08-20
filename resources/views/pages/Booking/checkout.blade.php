@@ -43,7 +43,7 @@
                         </div>
                         <div class="text-end">
                             <p class="text-sm text-garuda-grey">Quantity</p>
-                            <p class="font-semibold text-lg">{{ count($transaction['selected_seats']) }} people</p>
+                            <p class="font-semibold text-lg">{{ count($transaction['selected_seats'] ?? []) }} people</p>
                         </div>
                     </div>
                     <div class="flex flex-col rounded-[20px] border border-[#E8EFF7] p-5 gap-5">
@@ -122,7 +122,7 @@
                             <div>
                                 <p class="text-sm text-garuda-grey">Seats</p>
                                 <p class="font-semibold text-lg leading-[27px] mt-[2px]">
-                                    {{ implode(', ',$flight->seats->whereIn('id', $transaction['selected_seats'])->pluck('name')->toArray()) }}
+                                    {{ implode(', ', $flight->seats->whereIn('id', $transaction['selected_seats'])->pluck('name')->toArray()) }}
                                 </p>
                             </div>
                         </div>
